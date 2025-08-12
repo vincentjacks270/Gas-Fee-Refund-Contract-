@@ -10,6 +10,10 @@
 (define-constant err-max-refund-exceeded (err u108))
 (define-constant err-invalid-recipient (err u109))
 (define-constant err-contract-paused (err u110))
+(define-constant err-referral-code-taken (err u111))
+(define-constant err-invalid-referral-code (err u112))
+(define-constant err-self-referral (err u113))
+(define-constant err-already-referred (err u114))
 
 (define-data-var total-pool-balance uint u0)
 (define-data-var total-refunds-paid uint u0)
@@ -19,6 +23,8 @@
 (define-data-var claim-cooldown-blocks uint u144)
 (define-data-var contract-paused bool false)
 (define-data-var pool-owner principal tx-sender)
+(define-data-var referral-bonus-percentage uint u15)
+(define-data-var total-referrals-created uint u0)
 
 (define-map user-deposits principal uint)
 (define-map user-total-refunds principal uint)
@@ -29,6 +35,12 @@
   {amount: uint, claimed: bool, timestamp: uint})
 (define-map eligible-contracts principal bool)
 (define-map user-activity-score principal uint)
+(define-map referral-codes (string-ascii 20) principal)
+(define-map user-referral-code principal (string-ascii 20))
+(define-map user-referrer principal principal)
+(define-map referrer-referees principal (list 50 principal))
+(define-map user-referral-count principal uint)
+(define-map user-referral-earnings principal uint)
 
 (define-private (is-contract-owner)
   (is-eq tx-sender contract-owner))
@@ -43,6 +55,22 @@
 (define-private (update-activity-score (user principal) (points uint))
   (let ((current-score (default-to u0 (map-get? user-activity-score user))))
     (map-set user-activity-score user (+ current-score points))))
+
+(define-private (calculate-referral-bonus (refund-amount uint))
+  (let ((bonus-percentage (var-get referral-bonus-percentage)))
+    (/ (* refund-amount bonus-percentage) u100)))
+
+(define-private (pay-referral-bonus (referrer principal) (bonus-amount uint))
+  (let ((pool-balance (var-get total-pool-balance)))
+    (if (and (>= pool-balance bonus-amount) (> bonus-amount u0))
+      (begin
+        (try! (as-contract (stx-transfer? bonus-amount tx-sender referrer)))
+        (var-set total-pool-balance (- pool-balance bonus-amount))
+        (map-set user-referral-earnings referrer 
+                 (+ (default-to u0 (map-get? user-referral-earnings referrer)) bonus-amount))
+        (update-activity-score referrer u15)
+        (ok bonus-amount))
+      (ok u0))))
 
 (define-private (is-cooldown-active (user principal))
   (let ((last-claim (default-to u0 (map-get? user-last-claim user)))
@@ -90,6 +118,9 @@
              (+ (default-to u0 (map-get? user-claim-count claimer)) u1))
     (map-set user-last-claim claimer stacks-block-height)
     (update-activity-score claimer u25)
+    (match (map-get? user-referrer claimer)
+      referrer (try! (pay-referral-bonus referrer (calculate-referral-bonus refund-amount)))
+      u0)
     (ok refund-amount)))
 
 (define-public (batch-claim-refunds (claims (list 10 {gas-fee: uint, tx-id: (buff 32)})))
@@ -181,6 +212,40 @@
     (var-set pool-owner new-owner)
     (ok new-owner)))
 
+(define-public (create-referral-code (code (string-ascii 20)))
+  (let ((creator tx-sender))
+    (asserts! (> (len code) u0) err-invalid-amount)
+    (asserts! (is-none (map-get? referral-codes code)) err-referral-code-taken)
+    (asserts! (is-none (map-get? user-referral-code creator)) err-already-claimed)
+    (map-set referral-codes code creator)
+    (map-set user-referral-code creator code)
+    (var-set total-referrals-created (+ (var-get total-referrals-created) u1))
+    (update-activity-score creator u20)
+    (ok code)))
+
+(define-public (use-referral-code (code (string-ascii 20)))
+  (let ((user tx-sender))
+    (match (map-get? referral-codes code)
+      referrer (begin
+        (asserts! (not (is-eq user referrer)) err-self-referral)
+        (asserts! (is-none (map-get? user-referrer user)) err-already-referred)
+        (map-set user-referrer user referrer)
+        (let ((current-referees (default-to (list) (map-get? referrer-referees referrer))))
+          (map-set referrer-referees referrer (unwrap-panic (as-max-len? (append current-referees user) u50))))
+        (map-set user-referral-count referrer 
+                 (+ (default-to u0 (map-get? user-referral-count referrer)) u1))
+        (update-activity-score user u5)
+        (update-activity-score referrer u10)
+        (ok referrer))
+      err-invalid-referral-code)))
+
+(define-public (set-referral-bonus-percentage (new-percentage uint))
+  (begin
+    (asserts! (is-contract-owner) err-owner-only)
+    (asserts! (<= new-percentage u50) err-invalid-amount)
+    (var-set referral-bonus-percentage new-percentage)
+    (ok new-percentage)))
+
 (define-read-only (get-pool-balance)
   (var-get total-pool-balance))
 
@@ -238,3 +303,34 @@
    refund-percentage: (var-get refund-percentage),
    max-refund-per-claim: (var-get max-refund-per-claim),
    is-paused: (var-get contract-paused)})
+
+(define-read-only (get-user-referral-code (user principal))
+  (map-get? user-referral-code user))
+
+(define-read-only (get-referral-code-owner (code (string-ascii 20)))
+  (map-get? referral-codes code))
+
+(define-read-only (get-user-referrer (user principal))
+  (map-get? user-referrer user))
+
+(define-read-only (get-user-referees (user principal))
+  (default-to (list) (map-get? referrer-referees user)))
+
+(define-read-only (get-user-referral-count (user principal))
+  (default-to u0 (map-get? user-referral-count user)))
+
+(define-read-only (get-user-referral-earnings (user principal))
+  (default-to u0 (map-get? user-referral-earnings user)))
+
+(define-read-only (get-referral-bonus-percentage)
+  (var-get referral-bonus-percentage))
+
+(define-read-only (get-total-referrals-created)
+  (var-get total-referrals-created))
+
+(define-read-only (get-referral-stats (user principal))
+  {referral-code: (map-get? user-referral-code user),
+   referrer: (map-get? user-referrer user),
+   referral-count: (default-to u0 (map-get? user-referral-count user)),
+   referral-earnings: (default-to u0 (map-get? user-referral-earnings user)),
+   referees: (default-to (list) (map-get? referrer-referees user))})
