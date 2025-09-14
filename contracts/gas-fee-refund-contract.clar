@@ -14,6 +14,10 @@
 (define-constant err-invalid-referral-code (err u112))
 (define-constant err-self-referral (err u113))
 (define-constant err-already-referred (err u114))
+(define-constant err-stake-not-found (err u115))
+(define-constant err-stake-still-locked (err u116))
+(define-constant err-invalid-lock-period (err u117))
+(define-constant err-insufficient-staking-balance (err u118))
 
 (define-data-var total-pool-balance uint u0)
 (define-data-var total-refunds-paid uint u0)
@@ -25,6 +29,13 @@
 (define-data-var pool-owner principal tx-sender)
 (define-data-var referral-bonus-percentage uint u15)
 (define-data-var total-referrals-created uint u0)
+(define-data-var total-staked-balance uint u0)
+(define-data-var total-rewards-distributed uint u0)
+(define-data-var stake-30-day-apy uint u500)
+(define-data-var stake-90-day-apy uint u1200)
+(define-data-var stake-180-day-apy uint u2500)
+(define-data-var early-withdrawal-penalty uint u1000)
+(define-data-var next-stake-id uint u1)
 
 (define-map user-deposits principal uint)
 (define-map user-total-refunds principal uint)
@@ -41,6 +52,10 @@
 (define-map referrer-referees principal (list 50 principal))
 (define-map user-referral-count principal uint)
 (define-map user-referral-earnings principal uint)
+(define-map user-stakes uint {staker: principal, amount: uint, start-block: uint, lock-period: uint, apy-rate: uint, claimed: bool})
+(define-map user-stake-ids principal (list 20 uint))
+(define-map user-total-staked principal uint)
+(define-map user-total-rewards-earned principal uint)
 
 (define-private (is-contract-owner)
   (is-eq tx-sender contract-owner))
@@ -71,6 +86,24 @@
         (update-activity-score referrer u15)
         (ok bonus-amount))
       (ok u0))))
+
+(define-private (get-apy-rate (lock-period uint))
+  (if (is-eq lock-period u4320)
+    (var-get stake-30-day-apy)
+    (if (is-eq lock-period u12960)
+      (var-get stake-90-day-apy)
+      (if (is-eq lock-period u25920)
+        (var-get stake-180-day-apy)
+        u0))))
+
+(define-private (calculate-stake-rewards (amount uint) (lock-period uint) (elapsed-blocks uint))
+  (let ((apy-rate (get-apy-rate lock-period))
+        (annual-blocks u52560)
+        (reward-rate (/ (* apy-rate amount) u10000)))
+    (/ (* reward-rate elapsed-blocks) annual-blocks)))
+
+(define-private (calculate-early-withdrawal-penalty (amount uint))
+  (/ (* amount (var-get early-withdrawal-penalty)) u10000))
 
 (define-private (is-cooldown-active (user principal))
   (let ((last-claim (default-to u0 (map-get? user-last-claim user)))
@@ -246,6 +279,85 @@
     (var-set referral-bonus-percentage new-percentage)
     (ok new-percentage)))
 
+(define-public (create-stake (amount uint) (lock-period uint))
+  (let ((staker tx-sender)
+        (stake-id (var-get next-stake-id))
+        (current-deposits (default-to u0 (map-get? user-deposits staker)))
+        (apy-rate (get-apy-rate lock-period)))
+    (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (> apy-rate u0) err-invalid-lock-period)
+    (asserts! (>= current-deposits amount) err-insufficient-funds)
+    (asserts! (not (var-get contract-paused)) err-contract-paused)
+    (map-set user-stakes stake-id 
+             {staker: staker, 
+              amount: amount, 
+              start-block: stacks-block-height, 
+              lock-period: lock-period, 
+              apy-rate: apy-rate, 
+              claimed: false})
+    (let ((current-stake-ids (default-to (list) (map-get? user-stake-ids staker))))
+      (map-set user-stake-ids staker (unwrap-panic (as-max-len? (append current-stake-ids stake-id) u20))))
+    (map-set user-deposits staker (- current-deposits amount))
+    (map-set user-total-staked staker 
+             (+ (default-to u0 (map-get? user-total-staked staker)) amount))
+    (var-set total-staked-balance (+ (var-get total-staked-balance) amount))
+    (var-set next-stake-id (+ stake-id u1))
+    (update-activity-score staker u30)
+    (ok stake-id)))
+
+(define-public (unstake (stake-id uint))
+  (let ((staker tx-sender))
+    (match (map-get? user-stakes stake-id)
+      stake-info (begin
+        (asserts! (is-eq (get staker stake-info) staker) err-stake-not-found)
+        (asserts! (not (get claimed stake-info)) err-already-claimed)
+        (let ((amount (get amount stake-info))
+              (start-block (get start-block stake-info))
+              (lock-period (get lock-period stake-info))
+              (apy-rate (get apy-rate stake-info))
+              (current-block stacks-block-height)
+              (elapsed-blocks (- current-block start-block))
+              (is-matured (>= elapsed-blocks lock-period)))
+          (let ((rewards (calculate-stake-rewards amount lock-period elapsed-blocks))
+                (penalty (if is-matured u0 (calculate-early-withdrawal-penalty amount)))
+                (final-amount (+ amount rewards))
+                (withdrawal-amount (- final-amount penalty)))
+            (map-set user-stakes stake-id 
+                     {staker: staker, 
+                      amount: amount, 
+                      start-block: start-block, 
+                      lock-period: lock-period, 
+                      apy-rate: apy-rate, 
+                      claimed: true})
+            (map-set user-deposits staker 
+                     (+ (default-to u0 (map-get? user-deposits staker)) withdrawal-amount))
+            (map-set user-total-rewards-earned staker 
+                     (+ (default-to u0 (map-get? user-total-rewards-earned staker)) rewards))
+            (var-set total-staked-balance (- (var-get total-staked-balance) amount))
+            (var-set total-rewards-distributed (+ (var-get total-rewards-distributed) rewards))
+            (update-activity-score staker u20)
+            (ok {amount: withdrawal-amount, rewards: rewards, penalty: penalty}))))
+      err-stake-not-found)))
+
+(define-public (set-staking-apy (period uint) (new-apy uint))
+  (begin
+    (asserts! (is-contract-owner) err-owner-only)
+    (asserts! (<= new-apy u10000) err-invalid-amount)
+    (if (is-eq period u30)
+      (begin (var-set stake-30-day-apy new-apy) (ok new-apy))
+      (if (is-eq period u90)
+        (begin (var-set stake-90-day-apy new-apy) (ok new-apy))
+        (if (is-eq period u180)
+          (begin (var-set stake-180-day-apy new-apy) (ok new-apy))
+          err-invalid-lock-period)))))
+
+(define-public (set-early-withdrawal-penalty (new-penalty uint))
+  (begin
+    (asserts! (is-contract-owner) err-owner-only)
+    (asserts! (<= new-penalty u5000) err-invalid-amount)
+    (var-set early-withdrawal-penalty new-penalty)
+    (ok new-penalty)))
+
 (define-read-only (get-pool-balance)
   (var-get total-pool-balance))
 
@@ -334,3 +446,38 @@
    referral-count: (default-to u0 (map-get? user-referral-count user)),
    referral-earnings: (default-to u0 (map-get? user-referral-earnings user)),
    referees: (default-to (list) (map-get? referrer-referees user))})
+
+(define-read-only (get-stake-info (stake-id uint))
+  (map-get? user-stakes stake-id))
+
+(define-read-only (get-user-stake-ids (user principal))
+  (default-to (list) (map-get? user-stake-ids user)))
+
+(define-read-only (get-user-total-staked (user principal))
+  (default-to u0 (map-get? user-total-staked user)))
+
+(define-read-only (get-user-total-rewards-earned (user principal))
+  (default-to u0 (map-get? user-total-rewards-earned user)))
+
+(define-read-only (get-total-staked-balance)
+  (var-get total-staked-balance))
+
+(define-read-only (get-total-rewards-distributed)
+  (var-get total-rewards-distributed))
+
+(define-read-only (get-staking-apy-rates)
+  {stake-30-day: (var-get stake-30-day-apy),
+   stake-90-day: (var-get stake-90-day-apy),
+   stake-180-day: (var-get stake-180-day-apy)})
+
+(define-read-only (get-early-withdrawal-penalty-rate)
+  (var-get early-withdrawal-penalty))
+
+(define-read-only (calculate-potential-stake-rewards (amount uint) (lock-period uint) (elapsed-blocks uint))
+  (calculate-stake-rewards amount lock-period elapsed-blocks))
+
+(define-read-only (get-staking-stats (user principal))
+  {total-staked: (default-to u0 (map-get? user-total-staked user)),
+   total-rewards-earned: (default-to u0 (map-get? user-total-rewards-earned user)),
+   active-stakes: (default-to (list) (map-get? user-stake-ids user)),
+   stake-count: (len (default-to (list) (map-get? user-stake-ids user)))})
