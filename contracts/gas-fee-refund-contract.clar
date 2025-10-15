@@ -18,6 +18,7 @@
 (define-constant err-stake-still-locked (err u116))
 (define-constant err-invalid-lock-period (err u117))
 (define-constant err-insufficient-staking-balance (err u118))
+(define-constant err-invalid-tier (err u119))
 
 (define-data-var total-pool-balance uint u0)
 (define-data-var total-refunds-paid uint u0)
@@ -36,6 +37,15 @@
 (define-data-var stake-180-day-apy uint u2500)
 (define-data-var early-withdrawal-penalty uint u1000)
 (define-data-var next-stake-id uint u1)
+(define-data-var loyalty-tier-bronze-blocks uint u17280)
+(define-data-var loyalty-tier-silver-blocks uint u51840)
+(define-data-var loyalty-tier-gold-blocks uint u103680)
+(define-data-var loyalty-tier-platinum-blocks uint u207360)
+(define-data-var bronze-multiplier uint u100)
+(define-data-var silver-multiplier uint u110)
+(define-data-var gold-multiplier uint u125)
+(define-data-var platinum-multiplier uint u150)
+(define-data-var loyalty-enabled bool true)
 
 (define-map user-deposits principal uint)
 (define-map user-total-refunds principal uint)
@@ -56,6 +66,11 @@
 (define-map user-stake-ids principal (list 20 uint))
 (define-map user-total-staked principal uint)
 (define-map user-total-rewards-earned principal uint)
+(define-map user-join-block principal uint)
+(define-map user-last-activity-block principal uint)
+(define-map user-loyalty-tier principal (string-ascii 10))
+(define-map user-consecutive-activity-periods principal uint)
+(define-map user-loyalty-multiplier-earned principal uint)
 
 (define-private (is-contract-owner)
   (is-eq tx-sender contract-owner))
@@ -105,6 +120,64 @@
 (define-private (calculate-early-withdrawal-penalty (amount uint))
   (/ (* amount (var-get early-withdrawal-penalty)) u10000))
 
+(define-private (initialize-user-loyalty (user principal))
+  (if (is-none (map-get? user-join-block user))
+    (begin
+      (map-set user-join-block user stacks-block-height)
+      (map-set user-last-activity-block user stacks-block-height)
+      (map-set user-loyalty-tier user "Bronze")
+      (map-set user-consecutive-activity-periods user u0)
+      true)
+    false))
+
+(define-private (get-loyalty-tier-name (tenure-blocks uint))
+  (if (>= tenure-blocks (var-get loyalty-tier-platinum-blocks))
+    "Platinum"
+    (if (>= tenure-blocks (var-get loyalty-tier-gold-blocks))
+      "Gold"
+      (if (>= tenure-blocks (var-get loyalty-tier-silver-blocks))
+        "Silver"
+        "Bronze"))))
+
+(define-private (get-tier-multiplier (tier-name (string-ascii 10)))
+  (if (is-eq tier-name "Platinum")
+    (var-get platinum-multiplier)
+    (if (is-eq tier-name "Gold")
+      (var-get gold-multiplier)
+      (if (is-eq tier-name "Silver")
+        (var-get silver-multiplier)
+        (var-get bronze-multiplier)))))
+
+(define-private (calculate-loyalty-multiplier (user principal))
+  (if (var-get loyalty-enabled)
+    (let ((join-block (default-to stacks-block-height (map-get? user-join-block user)))
+          (tenure-blocks (- stacks-block-height join-block)))
+      (let ((tier-name (get-loyalty-tier-name tenure-blocks)))
+        (begin
+          (map-set user-loyalty-tier user tier-name)
+          (get-tier-multiplier tier-name))))
+    u100))
+
+(define-private (apply-loyalty-multiplier (amount uint) (user principal))
+  (if (var-get loyalty-enabled)
+    (let ((multiplier (calculate-loyalty-multiplier user)))
+      (begin
+        (map-set user-loyalty-multiplier-earned user 
+                 (+ (default-to u0 (map-get? user-loyalty-multiplier-earned user)) (- multiplier u100)))
+        (/ (* amount multiplier) u100)))
+    amount))
+
+(define-private (update-user-activity (user principal))
+  (begin
+    (initialize-user-loyalty user)
+    (map-set user-last-activity-block user stacks-block-height)
+    (let ((last-activity (default-to stacks-block-height (map-get? user-last-activity-block user)))
+          (current-periods (default-to u0 (map-get? user-consecutive-activity-periods user))))
+      (if (< (- stacks-block-height last-activity) u1440)
+        (map-set user-consecutive-activity-periods user (+ current-periods u1))
+        (map-set user-consecutive-activity-periods user u0)))
+    true))
+
 (define-private (is-cooldown-active (user principal))
   (let ((last-claim (default-to u0 (map-get? user-last-claim user)))
         (current-block stacks-block-height)
@@ -134,12 +207,14 @@
 
 (define-public (claim-gas-refund (gas-fee uint) (tx-id (buff 32)))
   (let ((claimer tx-sender)
-        (refund-amount (calculate-refund-amount gas-fee))
+        (base-refund (calculate-refund-amount gas-fee))
+        (refund-amount (apply-loyalty-multiplier base-refund claimer))
         (pool-balance (var-get total-pool-balance))
         (claim-key {user: claimer, block-height: stacks-block-height, tx-id: tx-id}))
-    (asserts! (validate-claim-eligibility claimer refund-amount) err-not-eligible)
+    (asserts! (validate-claim-eligibility claimer base-refund) err-not-eligible)
     (asserts! (>= pool-balance refund-amount) err-insufficient-funds)
     (asserts! (is-none (map-get? transaction-claims claim-key)) err-already-claimed)
+    (update-user-activity claimer)
     (try! (as-contract (stx-transfer? refund-amount tx-sender claimer)))
     (var-set total-pool-balance (- pool-balance refund-amount))
     (var-set total-refunds-paid (+ (var-get total-refunds-paid) refund-amount))
@@ -358,6 +433,39 @@
     (var-set early-withdrawal-penalty new-penalty)
     (ok new-penalty)))
 
+(define-public (set-loyalty-tier-threshold (tier (string-ascii 10)) (blocks uint))
+  (begin
+    (asserts! (is-contract-owner) err-owner-only)
+    (if (is-eq tier "Bronze")
+      (begin (var-set loyalty-tier-bronze-blocks blocks) (ok blocks))
+      (if (is-eq tier "Silver")
+        (begin (var-set loyalty-tier-silver-blocks blocks) (ok blocks))
+        (if (is-eq tier "Gold")
+          (begin (var-set loyalty-tier-gold-blocks blocks) (ok blocks))
+          (if (is-eq tier "Platinum")
+            (begin (var-set loyalty-tier-platinum-blocks blocks) (ok blocks))
+            err-invalid-tier))))))
+
+(define-public (set-tier-multiplier (tier (string-ascii 10)) (multiplier uint))
+  (begin
+    (asserts! (is-contract-owner) err-owner-only)
+    (asserts! (and (>= multiplier u100) (<= multiplier u200)) err-invalid-amount)
+    (if (is-eq tier "Bronze")
+      (begin (var-set bronze-multiplier multiplier) (ok multiplier))
+      (if (is-eq tier "Silver")
+        (begin (var-set silver-multiplier multiplier) (ok multiplier))
+        (if (is-eq tier "Gold")
+          (begin (var-set gold-multiplier multiplier) (ok multiplier))
+          (if (is-eq tier "Platinum")
+            (begin (var-set platinum-multiplier multiplier) (ok multiplier))
+            err-invalid-tier))))))
+
+(define-public (toggle-loyalty-system (enabled bool))
+  (begin
+    (asserts! (is-contract-owner) err-owner-only)
+    (var-set loyalty-enabled enabled)
+    (ok enabled)))
+
 (define-read-only (get-pool-balance)
   (var-get total-pool-balance))
 
@@ -481,3 +589,52 @@
    total-rewards-earned: (default-to u0 (map-get? user-total-rewards-earned user)),
    active-stakes: (default-to (list) (map-get? user-stake-ids user)),
    stake-count: (len (default-to (list) (map-get? user-stake-ids user)))})
+
+(define-read-only (get-user-loyalty-tier (user principal))
+  (map-get? user-loyalty-tier user))
+
+(define-read-only (get-user-join-block (user principal))
+  (map-get? user-join-block user))
+
+(define-read-only (get-user-tenure-blocks (user principal))
+  (match (map-get? user-join-block user)
+    join-block (- stacks-block-height join-block)
+    u0))
+
+(define-read-only (get-user-loyalty-multiplier (user principal))
+  (if (var-get loyalty-enabled)
+    (let ((join-block (default-to stacks-block-height (map-get? user-join-block user)))
+          (tenure-blocks (- stacks-block-height join-block)))
+      (let ((tier-name (get-loyalty-tier-name tenure-blocks)))
+        (get-tier-multiplier tier-name)))
+    u100))
+
+(define-read-only (get-user-consecutive-activity-periods (user principal))
+  (default-to u0 (map-get? user-consecutive-activity-periods user)))
+
+(define-read-only (get-user-loyalty-multiplier-earned (user principal))
+  (default-to u0 (map-get? user-loyalty-multiplier-earned user)))
+
+(define-read-only (get-loyalty-tier-thresholds)
+  {bronze: (var-get loyalty-tier-bronze-blocks),
+   silver: (var-get loyalty-tier-silver-blocks),
+   gold: (var-get loyalty-tier-gold-blocks),
+   platinum: (var-get loyalty-tier-platinum-blocks)})
+
+(define-read-only (get-tier-multipliers)
+  {bronze: (var-get bronze-multiplier),
+   silver: (var-get silver-multiplier),
+   gold: (var-get gold-multiplier),
+   platinum: (var-get platinum-multiplier)})
+
+(define-read-only (is-loyalty-enabled)
+  (var-get loyalty-enabled))
+
+(define-read-only (get-loyalty-stats (user principal))
+  {tier: (map-get? user-loyalty-tier user),
+   join-block: (map-get? user-join-block user),
+   tenure-blocks: (get-user-tenure-blocks user),
+   current-multiplier: (get-user-loyalty-multiplier user),
+   consecutive-periods: (default-to u0 (map-get? user-consecutive-activity-periods user)),
+   total-multiplier-earned: (default-to u0 (map-get? user-loyalty-multiplier-earned user)),
+   last-activity: (map-get? user-last-activity-block user)})
