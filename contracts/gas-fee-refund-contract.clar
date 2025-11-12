@@ -638,3 +638,32 @@
    consecutive-periods: (default-to u0 (map-get? user-consecutive-activity-periods user)),
    total-multiplier-earned: (default-to u0 (map-get? user-loyalty-multiplier-earned user)),
    last-activity: (map-get? user-last-activity-block user)})
+
+(define-read-only (get-refund-quote (user principal) (gas-fee uint))
+  (let ((base (calculate-refund-amount gas-fee))
+        (min (var-get min-transaction-fee))
+        (max (var-get max-refund-per-claim))
+        (cooldown (var-get claim-cooldown-blocks))
+        (last (default-to u0 (map-get? user-last-claim user)))
+        (current stacks-block-height)
+        (paused (var-get contract-paused))
+        (multiplier (get-user-loyalty-multiplier user))
+        (adjusted (/ (* base multiplier) u100))
+        (pool (var-get total-pool-balance))
+        (cooldown-active (< current (+ last cooldown)))
+        (tier-name (match (map-get? user-loyalty-tier user)
+                     name name
+                     (let ((join (default-to stacks-block-height (map-get? user-join-block user)))
+                           (tenure (- stacks-block-height join)))
+                       (get-loyalty-tier-name tenure))))
+        (eligible (and (>= base min) (<= base max) (not cooldown-active) (not paused))))
+    {base-refund: base,
+     adjusted-refund: adjusted,
+     multiplier: multiplier,
+     tier: tier-name,
+     eligible: eligible,
+     cooldown-active: cooldown-active,
+     cooldown-remaining: (if cooldown-active (- (+ last cooldown) current) u0),
+     pool-balance: pool,
+     min-fee: min,
+     max-refund: max}))
