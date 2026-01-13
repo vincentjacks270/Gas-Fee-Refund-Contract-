@@ -667,3 +667,43 @@
      pool-balance: pool,
      min-fee: min,
      max-refund: max}))
+
+(define-private (accumulate-batch-quote (claim {gas-fee: uint, tx-id: (buff 32)}) (acc {quotes: (list 10 {tx-id: (buff 32), gas-fee: uint, base-refund: uint, adjusted-refund: uint, eligible: bool}), total-base: uint, total-adjusted: uint, eligible-count: uint, min: uint, max: uint, cooldown-active: bool, paused: bool, multiplier: uint}))
+  (let ((base (calculate-refund-amount (get gas-fee claim)))
+        (adjusted (/ (* base (get multiplier acc)) u100))
+        (eligible (and (>= base (get min acc)) (<= base (get max acc)) (not (get cooldown-active acc)) (not (get paused acc))))
+        (entry {tx-id: (get tx-id claim), gas-fee: (get gas-fee claim), base-refund: base, adjusted-refund: adjusted, eligible: eligible})
+        (new-quotes (unwrap-panic (as-max-len? (append (get quotes acc) entry) u10)))
+        (new-total-base (+ (get total-base acc) base))
+        (new-total-adjusted (+ (get total-adjusted acc) adjusted))
+        (new-eligible-count (+ (get eligible-count acc) (if eligible u1 u0))))
+    {quotes: new-quotes, total-base: new-total-base, total-adjusted: new-total-adjusted, eligible-count: new-eligible-count, min: (get min acc), max: (get max acc), cooldown-active: (get cooldown-active acc), paused: (get paused acc), multiplier: (get multiplier acc)}))
+
+(define-read-only (get-batch-refund-quote (user principal) (claims (list 10 {gas-fee: uint, tx-id: (buff 32)})))
+  (let ((min (var-get min-transaction-fee))
+        (max (var-get max-refund-per-claim))
+        (cooldown (var-get claim-cooldown-blocks))
+        (last (default-to u0 (map-get? user-last-claim user)))
+        (current stacks-block-height)
+        (paused (var-get contract-paused))
+        (multiplier (get-user-loyalty-multiplier user))
+        (pool (var-get total-pool-balance))
+        (cooldown-active (< current (+ last cooldown)))
+        (tier-name (match (map-get? user-loyalty-tier user)
+                     name name
+                     (let ((join (default-to stacks-block-height (map-get? user-join-block user)))
+                           (tenure (- stacks-block-height join)))
+                       (get-loyalty-tier-name tenure)))))
+    (let ((initial {quotes: (list), total-base: u0, total-adjusted: u0, eligible-count: u0, min: min, max: max, cooldown-active: cooldown-active, paused: paused, multiplier: multiplier}))
+      (let ((result (fold accumulate-batch-quote claims initial)))
+        {summary: {total-base: (get total-base result),
+                   total-adjusted: (get total-adjusted result),
+                   eligible-count: (get eligible-count result),
+                   multiplier: multiplier,
+                   tier: tier-name,
+                   cooldown-active: cooldown-active,
+                   cooldown-remaining: (if cooldown-active (- (+ last cooldown) current) u0),
+                   pool-balance: pool,
+                   min-fee: min,
+                   max-refund: max},
+         quotes: (get quotes result)}))))
